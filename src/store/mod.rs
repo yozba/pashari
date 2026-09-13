@@ -63,11 +63,16 @@ pub struct Config {
     /// recording turned out to be effectively silent throughout
     /// (whether audio was never turned on, or was on but silent anyway).
     pub record_strip_silent_audio: bool,
-    /// The presets cycled through each time the FPS button is pressed
-    /// during recording setup (freely add/remove).
-    pub record_fps_presets: Vec<u32>,
-    /// The last-chosen recording FPS.
-    pub record_fps: u32,
+    /// FPS choices offered for MP4 recording.
+    #[serde(alias = "record_fps_presets")]
+    pub record_fps_presets_mp4: Vec<u32>,
+    /// FPS choices offered for GIF recording.
+    pub record_fps_presets_gif: Vec<u32>,
+    /// The last-chosen MP4 recording FPS.
+    #[serde(alias = "record_fps")]
+    pub record_fps_mp4: u32,
+    /// The last-chosen GIF recording FPS.
+    pub record_fps_gif: u32,
     /// The external editor's executable path. Used for Shift+E during
     /// region selection when set (E always opens the bundled Editor).
     pub external_editor: String,
@@ -111,8 +116,10 @@ impl Default for Config {
             record_audio_input_device: String::new(),
             record_audio_sample_rate: 48_000,
             record_strip_silent_audio: true,
-            record_fps_presets: vec![15, 24, 30, 60],
-            record_fps: 30,
+            record_fps_presets_mp4: vec![15, 24, 30, 60],
+            record_fps_presets_gif: vec![10, 15, 20, 25],
+            record_fps_mp4: 30,
+            record_fps_gif: 15,
             external_editor: String::new(),
             session_history_limit: 10,
             last_update_check: 0,
@@ -294,10 +301,12 @@ record_audio_sample_rate = {}
 # 事後除去するかどうか。
 record_strip_silent_audio = {}
 
-# 録画準備画面の FPS ボタンを押すたびに切り替える候補。自由に増減できます。
-record_fps_presets = [{}]
-# 前回選んだ FPS（自動的に覚えています。手編集も可）。
-record_fps = {}
+# 録画準備画面の FPS ドロップダウンに表示する候補。形式ごとに指定できます。
+record_fps_presets_mp4 = [{}]
+record_fps_presets_gif = [{}]
+# 形式ごとに前回選んだ FPS（自動的に覚えています。手編集も可）。
+record_fps_mp4 = {}
+record_fps_gif = {}
 
 # 外部エディタの実行ファイルパス（設定GUIの Editor タブから選べます）。
 # 設定されていれば、領域選択中の Shift+E でこのエディタへ渡せます
@@ -330,12 +339,18 @@ launch_at_startup = {}
         c.record_audio_input_device,
         c.record_audio_sample_rate,
         c.record_strip_silent_audio,
-        c.record_fps_presets
+        c.record_fps_presets_mp4
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", "),
-        c.record_fps,
+        c.record_fps_presets_gif
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        c.record_fps_mp4,
+        c.record_fps_gif,
         c.external_editor,
         c.session_history_limit,
         c.last_update_check,
@@ -419,6 +434,37 @@ mod tests {
                 .unwrap()
                 .record_strip_silent_audio
         );
+    }
+
+    #[test]
+    fn render_toml_round_trips_format_specific_fps() {
+        let cfg = Config {
+            record_fps_presets_mp4: vec![24, 30, 60],
+            record_fps_presets_gif: vec![10, 15, 20],
+            record_fps_mp4: 60,
+            record_fps_gif: 15,
+            ..Config::default()
+        };
+        let parsed = toml::from_str::<Config>(&render_toml(&cfg)).unwrap();
+        assert_eq!(parsed.record_fps_presets_mp4, [24, 30, 60]);
+        assert_eq!(parsed.record_fps_presets_gif, [10, 15, 20]);
+        assert_eq!(parsed.record_fps_mp4, 60);
+        assert_eq!(parsed.record_fps_gif, 15);
+    }
+
+    #[test]
+    fn old_fps_keys_migrate_to_mp4_settings() {
+        let parsed = toml::from_str::<Config>(
+            r#"
+record_fps_presets = [24, 30]
+record_fps = 24
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.record_fps_presets_mp4, [24, 30]);
+        assert_eq!(parsed.record_fps_mp4, 24);
+        assert_eq!(parsed.record_fps_presets_gif, [10, 15, 20, 25]);
+        assert_eq!(parsed.record_fps_gif, 15);
     }
 
     #[test]

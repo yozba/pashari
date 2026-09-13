@@ -27,19 +27,13 @@ use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
 };
 
+use super::animation::{create_encoder, frame_interval};
 use super::click_ripple::{ClickTracker, unpack_color};
 use super::{AudioSpec, RecordFormat, scale_pixels_nearest, scale_to_fit};
 
-const GIF_SPEED: i32 = 30;
-
 /// Polling interval from fps, shared by mp4/gif.
 fn interval_for_fps(fps: u32) -> Duration {
-    Duration::from_millis((1000 / fps.max(1) as u64).max(1))
-}
-
-/// GIF frame display time (centiseconds = 1/100 s) from fps.
-fn gif_delay_cs(fps: u32) -> u16 {
-    ((100 / fps.max(1)).max(1)) as u16
+    frame_interval(fps)
 }
 
 /// A running GDI recording thread; `stop()` signals it to stop and joins it.
@@ -137,7 +131,7 @@ fn run(
             audio,
             &stop,
         ),
-        RecordFormat::Gif => run_gif(&mut cap, &path, fps, max_width, max_height, &stop),
+        format => run_animation(&mut cap, &path, format, fps, max_width, max_height, &stop),
     }
 }
 
@@ -246,11 +240,11 @@ fn run_mp4(
     Ok(())
 }
 
-/// The gif polling loop: same frame-dropping and quantization as
-/// `GifHandler::on_frame_arrived`.
-fn run_gif(
+/// The animated-image polling loop, shared by all frame encoders.
+fn run_animation(
     cap: &mut GdiCapturer,
     path: &str,
+    format: RecordFormat,
     fps: u32,
     max_width: u32,
     max_height: u32,
@@ -258,19 +252,13 @@ fn run_gif(
 ) -> Result<(), String> {
     let (w, h) = cap.size();
     let (ow, oh) = scale_to_fit(w, h, max_width, max_height);
-    let file = std::fs::File::create(path).map_err(|e| format!("ファイル作成に失敗: {e}"))?;
-    let mut encoder = gif::Encoder::new(std::io::BufWriter::new(file), ow as u16, oh as u16, &[])
-        .map_err(|e| format!("GIF エンコーダの初期化に失敗: {e}"))?;
-    encoder
-        .set_repeat(gif::Repeat::Infinite)
-        .map_err(|e| format!("GIF 設定に失敗: {e}"))?;
+    let mut encoder = create_encoder(format, path, ow, oh, fps).map_err(|e| e.to_string())?;
 
     let mut raw = Vec::new();
     let mut rgba = vec![0u8; w as usize * h as usize * 4];
     let mut resized = vec![0u8; ow as usize * oh as usize * 4];
 
     let interval = interval_for_fps(fps);
-    let delay_cs = gif_delay_cs(fps);
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -287,7 +275,7 @@ fn run_gif(
             px[2] = s[0];
             px[3] = 255;
         }
-        let (fw, fh, buf): (u16, u16, &mut Vec<u8>) = if (ow, oh) != (w, h) {
+        let buf: &mut Vec<u8> = if (ow, oh) != (w, h) {
             scale_pixels_nearest(
                 &rgba,
                 w as usize,
@@ -296,18 +284,15 @@ fn run_gif(
                 ow as usize,
                 oh as usize,
             );
-            (ow as u16, oh as u16, &mut resized)
+            &mut resized
         } else {
-            (w as u16, h as u16, &mut rgba)
+            &mut rgba
         };
-        let mut gframe = gif::Frame::from_rgba_speed(fw, fh, buf, GIF_SPEED);
-        gframe.delay = delay_cs;
         encoder
-            .write_frame(&gframe)
-            .map_err(|e| format!("GIF フレーム書き出しに失敗: {e}"))?;
+            .write_frame(buf)
+            .map_err(|e| format!("Animation frame encoding failed: {e}"))?;
     }
-    // Dropping encoder here writes the trailer (same as GifHandler in gif.rs).
-    Ok(())
+    encoder.finish().map_err(|e| e.to_string())
 }
 
 /// Captures the screen rect via `BitBlt` on each call, reusing its DC/bitmap.
@@ -487,29 +472,14 @@ mod tests {
 
     #[test]
     fn interval_for_fps_matches_expected_values() {
-        assert_eq!(interval_for_fps(30), Duration::from_millis(33));
-        assert_eq!(interval_for_fps(60), Duration::from_millis(16));
-        assert_eq!(interval_for_fps(15), Duration::from_millis(66));
+        assert_eq!(interval_for_fps(30), Duration::from_nanos(33_333_333));
+        assert_eq!(interval_for_fps(60), Duration::from_nanos(16_666_667));
+        assert_eq!(interval_for_fps(15), Duration::from_nanos(66_666_667));
     }
 
     #[test]
     fn interval_for_fps_guards_against_zero() {
         // fps=0 (an invalid setting) is treated as 1fps, without a division panic.
         assert_eq!(interval_for_fps(0), Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn gif_delay_cs_matches_expected_values() {
-        assert_eq!(gif_delay_cs(15), 6);
-        assert_eq!(gif_delay_cs(30), 3);
-        assert_eq!(gif_delay_cs(60), 1);
-    }
-
-    #[test]
-    fn gif_delay_cs_never_zero() {
-        // Even at a high fps where 100/fps would be 0, use at least 1 centisecond.
-        assert_eq!(gif_delay_cs(200), 1);
-        // fps=0 (an invalid setting) is treated as 1fps.
-        assert_eq!(gif_delay_cs(0), 100);
     }
 }

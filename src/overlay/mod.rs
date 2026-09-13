@@ -63,6 +63,10 @@ const CTRL_MAX_BTNS: usize = 6;
 const CTRL_RESERVE_W: usize = 60;
 const CONTROL_W: usize = CTRL_PAD * 2 + ACTION_BTN * CTRL_MAX_BTNS + CTRL_RESERVE_W;
 const CONTROL_H: usize = CTRL_PAD * 2 + ACTION_BTN;
+const CTRL_DROPDOWN_ROW_H: usize = 32;
+const CTRL_DROPDOWN_W: usize = 112;
+const CTRL_DROPDOWN_GAP: usize = 4;
+const GIF_MAX_FPS: u32 = 25;
 /// Redraw interval for the control bar while recording. The elapsed-time
 /// display alone would only need 1Hz, but this is shorter so the
 /// Desktop/Mic level meters animate smoothly.
@@ -153,6 +157,34 @@ enum CtrlBtn {
     /// End (cancels during setup, stops and saves while recording;
     /// provided as an explicit button less error-prone than Esc).
     Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlDropdown {
+    Format,
+    Fps,
+}
+
+fn sanitize_fps_presets(values: Vec<u32>, fallback: &[u32], max: u32) -> Vec<u32> {
+    let mut sanitized = Vec::with_capacity(values.len());
+    for fps in values {
+        if fps != 0 && fps <= max && !sanitized.contains(&fps) {
+            sanitized.push(fps);
+        }
+    }
+    if sanitized.is_empty() {
+        fallback.to_vec()
+    } else {
+        sanitized
+    }
+}
+
+fn nearest_fps(requested: u32, options: &[u32]) -> u32 {
+    options
+        .iter()
+        .copied()
+        .min_by_key(|fps| fps.abs_diff(requested))
+        .unwrap_or(requested.max(1))
 }
 
 /// Resize direction for the selection rect (4 corners + 4 edges). Edges
@@ -512,6 +544,10 @@ pub struct Overlay {
     control_window: Option<Rc<Window>>,
     control_context: Option<softbuffer::Context<Rc<Window>>>,
     control_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    control_popup_window: Option<Rc<Window>>,
+    control_popup_context: Option<softbuffer::Context<Rc<Window>>>,
+    control_popup_surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    control_popup_physical_size: (usize, usize),
     /// The control bar's logical (DPI-independent) size, used for layout
     /// and hit-testing — see `control_dpi`.
     control_size: (usize, usize),
@@ -523,12 +559,20 @@ pub struct Overlay {
     control_dpi: f64,
     /// The button the cursor is over on the control bar.
     control_hover: Option<CtrlBtn>,
-    /// Output format (toggle, default MP4).
+    /// The open recording-setup dropdown, if any.
+    control_dropdown: Option<CtrlDropdown>,
+    /// The option row the cursor is over in the open dropdown.
+    control_option_hover: Option<usize>,
+    /// Control-bar screen position, used to anchor the dropdown popup.
+    control_position: PhysicalPosition<i32>,
+    /// Whether dropdown rows extend above rather than below the button bar.
+    control_dropdown_above: bool,
+    /// Output format (default MP4).
     record_format: capture::RecordFormat,
-    /// Current recording FPS.
-    fps: u32,
-    /// The presets cycled through each time the FPS button is pressed (read from config).
-    fps_presets: Vec<u32>,
+    fps_mp4: u32,
+    fps_gif: u32,
+    fps_presets_mp4: Vec<u32>,
+    fps_presets_gif: Vec<u32>,
     /// Whether to record desktop audio (toggle, default off).
     desktop_audio: bool,
     /// Whether to record the mic (toggle, default off).
@@ -594,6 +638,12 @@ impl Overlay {
         } else {
             capture::RecordFormat::Mp4
         };
+        let fps_presets_mp4 =
+            sanitize_fps_presets(cfg.record_fps_presets_mp4, &[15, 24, 30, 60], u32::MAX);
+        let fps_presets_gif =
+            sanitize_fps_presets(cfg.record_fps_presets_gif, &[10, 15, 20, 25], GIF_MAX_FPS);
+        let fps_mp4 = nearest_fps(cfg.record_fps_mp4, &fps_presets_mp4);
+        let fps_gif = nearest_fps(cfg.record_fps_gif, &fps_presets_gif);
         let keys = RegionKeys::from_config(&crate::store::hotkeys::snapshot());
         Self {
             frozen,
@@ -633,13 +683,23 @@ impl Overlay {
             control_window: None,
             control_context: None,
             control_surface: None,
+            control_popup_window: None,
+            control_popup_context: None,
+            control_popup_surface: None,
+            control_popup_physical_size: (0, 0),
             control_size: (0, 0),
             control_physical_size: (0, 0),
             control_dpi: 1.0,
             control_hover: None,
+            control_dropdown: None,
+            control_option_hover: None,
+            control_position: PhysicalPosition::new(0, 0),
+            control_dropdown_above: false,
             record_format,
-            fps: cfg.record_fps.max(1),
-            fps_presets: cfg.record_fps_presets,
+            fps_mp4,
+            fps_gif,
+            fps_presets_mp4,
+            fps_presets_gif,
             desktop_audio: cfg.record_desktop_audio,
             mic: cfg.record_mic,
             recorder: None,
@@ -659,13 +719,11 @@ impl Overlay {
     /// over the next time capture mode is entered.
     fn save_record_prefs(&self) {
         let mut cfg = crate::store::snapshot();
-        cfg.record_format = match self.record_format {
-            capture::RecordFormat::Mp4 => "mp4".into(),
-            capture::RecordFormat::Gif => "gif".into(),
-        };
+        cfg.record_format = self.record_format.extension().into();
         cfg.record_desktop_audio = self.desktop_audio;
         cfg.record_mic = self.mic;
-        cfg.record_fps = self.fps;
+        cfg.record_fps_mp4 = self.fps_mp4;
+        cfg.record_fps_gif = self.fps_gif;
         crate::store::set_and_save(cfg);
     }
 
@@ -1036,8 +1094,7 @@ impl Overlay {
     /// from the actual recording's session; its output PCM is discarded
     /// (drained in `about_to_wait`). No-op for gif, which doesn't support audio.
     fn start_preview_audio(&mut self) {
-        if self.preview_audio.is_some() || !matches!(self.record_format, capture::RecordFormat::Mp4)
-        {
+        if self.preview_audio.is_some() || !self.record_format.supports_audio() {
             return;
         }
         let cfg = crate::store::snapshot();
@@ -1207,26 +1264,54 @@ impl Overlay {
         // mismatched monitor heights/layouts, so clamp within the
         // monitor showing the recording region instead.
         let bounds = containing_monitor(&self.frozen.monitors, r, canvas);
+        let dpi = containing_monitor_index(&self.frozen.monitors, r)
+            .and_then(|index| self.frozen.monitor_dpis.get(index))
+            .copied()
+            .unwrap_or(1.0);
+        let control_w_px = (CONTROL_W as f64 * dpi).round() as usize;
+        let control_h_px = (CONTROL_H as f64 * dpi).round() as usize;
+        let control_gap_px = (12.0 * dpi).round() as usize;
         // Below the region, else above, else clamped (still local coordinates here).
         let x =
             r.x0.max(bounds.x0)
-                .min(bounds.x1.saturating_sub(CONTROL_W).max(bounds.x0));
-        let y = if r.y1 + 12 + CONTROL_H <= bounds.y1 {
-            r.y1 + 12
-        } else if r.y0 >= bounds.y0 + CONTROL_H + 12 {
-            r.y0 - CONTROL_H - 12
+                .min(bounds.x1.saturating_sub(control_w_px).max(bounds.x0));
+        let y = if r.y1 + control_gap_px + control_h_px <= bounds.y1 {
+            r.y1 + control_gap_px
+        } else if r.y0 >= bounds.y0 + control_h_px + control_gap_px {
+            r.y0 - control_h_px - control_gap_px
         } else {
-            bounds.y1.saturating_sub(CONTROL_H).max(bounds.y0)
+            bounds.y1.saturating_sub(control_h_px).max(bounds.y0)
+        };
+        let max_rows = capture::RecordFormat::ALL
+            .len()
+            .max(self.fps_presets_mp4.len())
+            .max(self.fps_presets_gif.len());
+        let max_popup_height =
+            ((max_rows * CTRL_DROPDOWN_ROW_H + CTRL_DROPDOWN_GAP) as f64 * dpi).round() as usize;
+        let space_above = y.saturating_sub(bounds.y0);
+        let space_below = bounds.y1.saturating_sub(y + control_h_px);
+        let prefer_above = y < r.y0;
+        self.control_dropdown_above = match (
+            prefer_above,
+            space_above >= max_popup_height,
+            space_below >= max_popup_height,
+        ) {
+            (true, true, _) => true,
+            (false, _, true) => false,
+            (_, true, false) => true,
+            (_, false, true) => false,
+            _ => space_above > space_below,
         };
         // The control bar is a separate top-level window, so convert to screen absolute coordinates.
         let (ox, oy) = self.frozen.origin;
+        self.control_position = PhysicalPosition::new(x as i32 + ox, y as i32 + oy);
 
         let attrs = Window::default_attributes()
             .with_title("pashari Recording")
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_position(PhysicalPosition::new(x as i32 + ox, y as i32 + oy))
+            .with_position(self.control_position)
             .with_inner_size(LogicalSize::new(CONTROL_W as f64, CONTROL_H as f64))
             // Created hidden so the animation-disable flag can be set before it's shown.
             .with_visible(false)
@@ -1266,12 +1351,12 @@ impl Overlay {
         let Some(region) = self.record_region else {
             return;
         };
+        self.set_control_dropdown(event_loop, None);
         // The real Recorder gets its own new AudioSession, so release the
         // preview one first (avoids grabbing the mic/desktop audio twice).
         self.stop_preview_audio();
-        let is_mp4 = matches!(self.record_format, capture::RecordFormat::Mp4);
-        let ext = if is_mp4 { "mp4" } else { "gif" };
-        let path = match crate::export::output_path(ext) {
+        let supports_audio = self.record_format.supports_audio();
+        let path = match crate::export::output_path(self.record_format.extension()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("録画パスの用意に失敗: {e}");
@@ -1291,10 +1376,9 @@ impl Overlay {
             y1: region.y1 as i32 + oy,
             path: path.to_string_lossy().into_owned(),
             format: self.record_format,
-            // GIF has no audio.
-            desktop_audio: is_mp4 && self.desktop_audio,
-            mic: is_mp4 && self.mic,
-            fps: self.fps,
+            desktop_audio: supports_audio && self.desktop_audio,
+            mic: supports_audio && self.mic,
+            fps: self.current_fps(),
             show_cursor: cfg.record_show_cursor,
             bitrate_mbps: cfg.record_bitrate_mbps,
             max_width: cfg.record_max_width,
@@ -1348,11 +1432,182 @@ impl Overlay {
         }
     }
 
+    fn current_fps(&self) -> u32 {
+        match self.record_format {
+            capture::RecordFormat::Mp4 => self.fps_mp4,
+            capture::RecordFormat::Gif => self.fps_gif,
+        }
+    }
+
+    fn current_fps_options(&self) -> &[u32] {
+        match self.record_format {
+            capture::RecordFormat::Mp4 => &self.fps_presets_mp4,
+            capture::RecordFormat::Gif => &self.fps_presets_gif,
+        }
+    }
+
+    fn set_current_fps(&mut self, fps: u32) {
+        match self.record_format {
+            capture::RecordFormat::Mp4 => self.fps_mp4 = fps,
+            capture::RecordFormat::Gif => self.fps_gif = fps,
+        }
+    }
+
+    fn control_dropdown_row_count(&self, dropdown: CtrlDropdown) -> usize {
+        match dropdown {
+            CtrlDropdown::Format => capture::RecordFormat::ALL.len(),
+            CtrlDropdown::Fps => self.current_fps_options().len(),
+        }
+    }
+
+    fn control_popup_height(&self) -> usize {
+        self.control_dropdown
+            .map(|dropdown| self.control_dropdown_row_count(dropdown) * CTRL_DROPDOWN_ROW_H)
+            .unwrap_or(0)
+    }
+
+    fn control_dropdown_rects(&self) -> Vec<Rect> {
+        let Some(dropdown) = self.control_dropdown else {
+            return Vec::new();
+        };
+        let rows = self.control_dropdown_row_count(dropdown);
+        (0..rows)
+            .map(|index| Rect {
+                x0: 0,
+                y0: index * CTRL_DROPDOWN_ROW_H,
+                x1: CTRL_DROPDOWN_W,
+                y1: (index + 1) * CTRL_DROPDOWN_ROW_H,
+            })
+            .collect()
+    }
+
+    fn control_option_hit(&self, x: usize, y: usize) -> Option<usize> {
+        self.control_dropdown_rects()
+            .into_iter()
+            .position(|rect| x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1)
+    }
+
+    fn set_control_dropdown(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        dropdown: Option<CtrlDropdown>,
+    ) {
+        self.control_popup_surface = None;
+        self.control_popup_context = None;
+        self.control_popup_window = None;
+        self.control_popup_physical_size = (0, 0);
+        self.control_dropdown = dropdown;
+        self.control_option_hover = None;
+        if let Some(window) = self.control_window.as_ref() {
+            window.request_redraw();
+        }
+        let Some(dropdown) = dropdown else {
+            return;
+        };
+
+        let anchor = match dropdown {
+            CtrlDropdown::Format => CtrlBtn::Format,
+            CtrlDropdown::Fps => CtrlBtn::Fps,
+        };
+        let Some((_, anchor_rect)) = self
+            .control_buttons()
+            .into_iter()
+            .find(|(button, _)| *button == anchor)
+        else {
+            self.control_dropdown = None;
+            return;
+        };
+        let popup_height = self.control_popup_height();
+        let popup_x =
+            self.control_position.x + (anchor_rect.x0 as f64 * self.control_dpi).round() as i32;
+        let popup_y = if self.control_dropdown_above {
+            self.control_position.y
+                - ((popup_height + CTRL_DROPDOWN_GAP) as f64 * self.control_dpi).round() as i32
+        } else {
+            self.control_position.y
+                + ((CONTROL_H + CTRL_DROPDOWN_GAP) as f64 * self.control_dpi).round() as i32
+        };
+        let attrs = Window::default_attributes()
+            .with_title("pashari Recording Options")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_position(PhysicalPosition::new(popup_x, popup_y))
+            .with_inner_size(LogicalSize::new(
+                CTRL_DROPDOWN_W as f64,
+                popup_height as f64,
+            ))
+            .with_visible(false)
+            .with_skip_taskbar(true);
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Rc::new(window),
+            Err(error) => {
+                eprintln!("Failed to create recording options window: {error}");
+                self.control_dropdown = None;
+                return;
+            }
+        };
+        exclude_from_capture(&window);
+        disable_window_animations(&window);
+        let context = match softbuffer::Context::new(window.clone()) {
+            Ok(context) => context,
+            Err(error) => {
+                eprintln!("Failed to create recording options context: {error}");
+                self.control_dropdown = None;
+                return;
+            }
+        };
+        let mut surface = match softbuffer::Surface::new(&context, window.clone()) {
+            Ok(surface) => surface,
+            Err(error) => {
+                eprintln!("Failed to create recording options surface: {error}");
+                self.control_dropdown = None;
+                return;
+            }
+        };
+        let size = window.inner_size();
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        if let Err(error) = surface.resize(
+            NonZeroU32::new(width).unwrap(),
+            NonZeroU32::new(height).unwrap(),
+        ) {
+            eprintln!("Failed to resize recording options surface: {error}");
+            self.control_dropdown = None;
+            return;
+        }
+        self.control_popup_physical_size = (width as usize, height as usize);
+        self.control_popup_window = Some(window.clone());
+        self.control_popup_context = Some(context);
+        self.control_popup_surface = Some(surface);
+        window.set_visible(true);
+        window.request_redraw();
+    }
+
+    fn select_control_option(&mut self, index: usize) -> bool {
+        match self.control_dropdown {
+            Some(CtrlDropdown::Format) => {
+                let Some(format) = capture::RecordFormat::ALL.get(index).copied() else {
+                    return false;
+                };
+                let changed = format != self.record_format;
+                self.record_format = format;
+                changed
+            }
+            Some(CtrlDropdown::Fps) => {
+                let Some(fps) = self.current_fps_options().get(index).copied() else {
+                    return false;
+                };
+                self.set_current_fps(fps);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// The control bar's buttons and their rects (mode-dependent). All
     /// the same square size (`ACTION_BTN`), matching the action menu.
     fn control_buttons(&self) -> Vec<(CtrlBtn, Rect)> {
-        let ch = self.control_size.1;
-        let y0 = ch.saturating_sub(ACTION_BTN) / 2;
+        let y0 = CTRL_PAD;
 
         // (button, gap from the previous button). All gaps are 0
         // (packed together) for now; to space out a specific button
@@ -1410,10 +1665,12 @@ impl Overlay {
         let recording = matches!(self.mode, Mode::Recording);
         let secs = self.record_started.elapsed().as_secs();
         let hover = self.control_hover;
+        let dropdown = self.control_dropdown;
         let desktop_on = self.desktop_audio;
         let mic_on = self.mic;
-        let is_gif = matches!(self.record_format, capture::RecordFormat::Gif);
-        let fps = self.fps;
+        let record_format = self.record_format;
+        let supports_audio = record_format.supports_audio();
+        let fps = self.current_fps();
         // Reads the level meters from Recorder while recording, or the
         // preview session during setup (before Start).
         let (desktop_level, mic_level) = if let Some(rec) = self.recorder.as_ref() {
@@ -1448,18 +1705,29 @@ impl Overlay {
                     CtrlBtn::Primary if recording => (0x00E0_4040, "Stop".into(), true),
                     CtrlBtn::Primary => (0x0033_A852, "Start".into(), true),
                     CtrlBtn::Format => (
-                        0x0044_4444,
-                        if is_gif { "GIF".into() } else { "MP4".into() },
+                        if dropdown == Some(CtrlDropdown::Format) {
+                            ACCENT
+                        } else {
+                            0x0044_4444
+                        },
+                        record_format.label().into(),
                         true,
                     ),
-                    CtrlBtn::Fps => (0x0044_4444, format!("{fps} FPS"), true),
-                    // GIF can't carry audio, so shown disabled.
-                    CtrlBtn::Desktop if is_gif => (0x0033_3333, "Desktop".into(), false),
+                    CtrlBtn::Fps => (
+                        if dropdown == Some(CtrlDropdown::Fps) {
+                            ACCENT
+                        } else {
+                            0x0044_4444
+                        },
+                        format!("{fps} FPS"),
+                        true,
+                    ),
+                    CtrlBtn::Desktop if !supports_audio => (0x0033_3333, "Desktop".into(), false),
                     CtrlBtn::Desktop => {
                         let c = if desktop_on { 0x004D_A6FF } else { 0x0044_4444 };
                         (c, "Desktop".into(), true)
                     }
-                    CtrlBtn::Mic if is_gif => (0x0033_3333, "Mic".into(), false),
+                    CtrlBtn::Mic if !supports_audio => (0x0033_3333, "Mic".into(), false),
                     CtrlBtn::Mic => {
                         let c = if mic_on { 0x004D_A6FF } else { 0x0044_4444 };
                         (c, "Mic".into(), true)
@@ -1473,9 +1741,61 @@ impl Overlay {
                 };
                 if let Some(t) = text {
                     let tcolor = if enabled { 0x00FF_FFFF } else { 0x0088_8888 };
-                    crate::ui::draw_icon_button(&mut canvas, *rect, bg, tcolor, &label, tcolor, t);
+                    match btn {
+                        CtrlBtn::Format => {
+                            canvas.fill(*rect, bg);
+                            let font = 17.0;
+                            let x = rect.x0 as f32
+                                + (rect.width() as f32 - t.text_width(&label, font)) / 2.0;
+                            let y = t.baseline_for_center((rect.y0 + rect.y1) as f32 / 2.0, font);
+                            t.draw(&mut canvas, x, y, &label, font, tcolor);
+                        }
+                        CtrlBtn::Fps => {
+                            canvas.fill(*rect, bg);
+                            let number = fps.to_string();
+                            let number_font = 17.0;
+                            let number_x = rect.x0 as f32
+                                + (rect.width() as f32 - t.text_width(&number, number_font)) / 2.0;
+                            let number_y = t.baseline_for_center(
+                                rect.y0 as f32 + rect.height() as f32 * 0.38,
+                                number_font,
+                            );
+                            t.draw(
+                                &mut canvas,
+                                number_x,
+                                number_y,
+                                &number,
+                                number_font,
+                                tcolor,
+                            );
+                            let unit = "FPS";
+                            let unit_font = 12.0;
+                            let unit_x = rect.x0 as f32
+                                + (rect.width() as f32 - t.text_width(unit, unit_font)) / 2.0;
+                            let unit_y = t.baseline_for_center(
+                                rect.y0 as f32 + rect.height() as f32 * 0.7,
+                                unit_font,
+                            );
+                            t.draw(&mut canvas, unit_x, unit_y, unit, unit_font, tcolor);
+                        }
+                        _ => crate::ui::draw_icon_button(
+                            &mut canvas,
+                            *rect,
+                            bg,
+                            tcolor,
+                            &label,
+                            tcolor,
+                            t,
+                        ),
+                    }
                 } else {
                     canvas.fill(*rect, bg);
+                }
+                if matches!(btn, CtrlBtn::Format | CtrlBtn::Fps) {
+                    let cx = rect.x1 as i64 - 8;
+                    let cy = rect.y0 as i64 + 8;
+                    canvas.line(cx - 3, cy - 2, cx, cy + 1, 1, 0x00DD_DDDD);
+                    canvas.line(cx, cy + 1, cx + 3, cy - 2, 1, 0x00DD_DDDD);
                 }
                 // Overlays a level meter on the inner-right side of the
                 // Desktop/Mic buttons, so it's visible at a glance whether
@@ -1510,6 +1830,63 @@ impl Overlay {
         let _ = buf.present();
     }
 
+    fn draw_control_popup(&mut self) {
+        let Some(dropdown) = self.control_dropdown else {
+            return;
+        };
+        let option_hover = self.control_option_hover;
+        let record_format = self.record_format;
+        let fps = self.current_fps();
+        let fps_options = self.current_fps_options().to_vec();
+        let rows: Vec<(Rect, String, bool)> = self
+            .control_dropdown_rects()
+            .into_iter()
+            .enumerate()
+            .map(|(index, rect)| match dropdown {
+                CtrlDropdown::Format => {
+                    let format = capture::RecordFormat::ALL[index];
+                    (rect, format.label().into(), format == record_format)
+                }
+                CtrlDropdown::Fps => {
+                    let option = fps_options[index];
+                    (rect, format!("{option} FPS"), option == fps)
+                }
+            })
+            .collect();
+        let text = self.text.as_ref();
+        let Some(surface) = self.control_popup_surface.as_mut() else {
+            return;
+        };
+        let mut buffer = match surface.buffer_mut() {
+            Ok(buffer) => buffer,
+            Err(_) => return,
+        };
+        buffer.fill(0x001E_1E1E);
+        let (width, height) = self.control_popup_physical_size;
+        let mut canvas = Canvas {
+            buf: &mut buffer[..],
+            w: width,
+            h: height,
+            scale: self.control_dpi,
+        };
+        for (index, (rect, label, selected)) in rows.iter().enumerate() {
+            let base = if *selected { ACCENT } else { 0x0044_4444 };
+            let bg = if option_hover == Some(index) {
+                lighten(base)
+            } else {
+                base
+            };
+            canvas.fill(*rect, bg);
+            if let Some(text) = text {
+                let font = 15.0;
+                let x = rect.x0 as f32 + (rect.width() as f32 - text.text_width(label, font)) / 2.0;
+                let y = text.baseline_for_center((rect.y0 + rect.y1) as f32 / 2.0, font);
+                text.draw(&mut canvas, x, y, label, font, 0x00FF_FFFF);
+            }
+        }
+        let _ = buffer.present();
+    }
+
     /// Event handling for `mode != Selecting` (control bar + region border).
     fn recording_family_event(
         &mut self,
@@ -1517,6 +1894,14 @@ impl Overlay {
         id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .control_popup_window
+            .as_ref()
+            .is_some_and(|window| window.id() == id)
+        {
+            self.control_popup_event(event_loop, event);
+            return;
+        }
         // Closing is handled the same regardless of which window it came
         // from. Esc doesn't end the session (error-prone; only the
         // control bar's Quit button does that).
@@ -1533,6 +1918,64 @@ impl Overlay {
                 WindowEvent::Resized(size) => sw.resize(size.width, size.height),
                 _ => {}
             }
+        }
+    }
+
+    fn control_popup_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.set_control_dropdown(event_loop, None),
+            WindowEvent::Resized(size) => {
+                if let Some(surface) = self.control_popup_surface.as_mut() {
+                    let (width, height) = (size.width.max(1), size.height.max(1));
+                    let _ = surface.resize(
+                        NonZeroU32::new(width).unwrap(),
+                        NonZeroU32::new(height).unwrap(),
+                    );
+                    self.control_popup_physical_size = (width as usize, height as usize);
+                }
+                if let Some(window) = self.control_popup_window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                self.set_control_dropdown(event_loop, None);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let x = position.x / self.control_dpi;
+                let y = position.y / self.control_dpi;
+                let hover = self.control_option_hit(x as usize, y as usize);
+                if hover != self.control_option_hover {
+                    self.control_option_hover = hover;
+                    if let Some(window) = self.control_popup_window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.control_option_hover.take().is_some()
+                    && let Some(window) = self.control_popup_window.as_ref()
+                {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. }
+                if button == MouseButton::Left && state == ElementState::Released =>
+            {
+                if let Some(index) = self.control_option_hover {
+                    let format_changed = self.select_control_option(index);
+                    self.set_control_dropdown(event_loop, None);
+                    if format_changed {
+                        self.stop_preview_audio();
+                        self.start_preview_audio();
+                    }
+                    self.save_record_prefs();
+                }
+            }
+            WindowEvent::RedrawRequested => self.draw_control_popup(),
+            _ => {}
         }
     }
 
@@ -1555,42 +1998,45 @@ impl Overlay {
                 }
             }
 
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                    && self.control_dropdown.is_some() =>
+            {
+                self.set_control_dropdown(event_loop, None);
+            }
+
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left && state == ElementState::Released {
+                    if let Some(open) = self.control_dropdown {
+                        let next = match self.control_hover {
+                            Some(CtrlBtn::Format) if open != CtrlDropdown::Format => {
+                                Some(CtrlDropdown::Format)
+                            }
+                            Some(CtrlBtn::Fps) if open != CtrlDropdown::Fps => {
+                                Some(CtrlDropdown::Fps)
+                            }
+                            _ => None,
+                        };
+                        self.set_control_dropdown(event_loop, next);
+                        return;
+                    }
                     match self.control_hover {
                         Some(CtrlBtn::Primary) => match self.mode {
                             Mode::Recording => self.stop_recording(event_loop),
                             _ => self.begin_recording(event_loop),
                         },
                         Some(CtrlBtn::Format) => {
-                            self.record_format = match self.record_format {
-                                capture::RecordFormat::Mp4 => capture::RecordFormat::Gif,
-                                capture::RecordFormat::Gif => capture::RecordFormat::Mp4,
-                            };
-                            // GIF doesn't support audio, so stop the
-                            // preview; it restarts with the current
-                            // toggle state if switched back to MP4 (during setup).
-                            self.stop_preview_audio();
-                            self.start_preview_audio();
-                            self.save_record_prefs();
-                            if let Some(w) = self.control_window.as_ref() {
-                                w.request_redraw();
-                            }
+                            self.set_control_dropdown(event_loop, Some(CtrlDropdown::Format));
                         }
                         Some(CtrlBtn::Fps) => {
-                            self.fps = next_fps(self.fps, &self.fps_presets);
-                            self.save_record_prefs();
-                            if let Some(w) = self.control_window.as_ref() {
-                                w.request_redraw();
-                            }
+                            self.set_control_dropdown(event_loop, Some(CtrlDropdown::Fps));
                         }
                         // The audio toggles are disabled when GIF is
                         // selected (only flip for mp4). Can be switched
                         // during setup or recording; while recording it
                         // also applies to the actual recording.
-                        Some(CtrlBtn::Desktop)
-                            if matches!(self.record_format, capture::RecordFormat::Mp4) =>
-                        {
+                        Some(CtrlBtn::Desktop) if self.record_format.supports_audio() => {
                             self.desktop_audio = !self.desktop_audio;
                             if let Some(rec) = self.recorder.as_mut() {
                                 rec.set_desktop_audio(self.desktop_audio);
@@ -1607,9 +2053,7 @@ impl Overlay {
                                 w.request_redraw();
                             }
                         }
-                        Some(CtrlBtn::Mic)
-                            if matches!(self.record_format, capture::RecordFormat::Mp4) =>
-                        {
+                        Some(CtrlBtn::Mic) if self.record_format.supports_audio() => {
                             self.mic = !self.mic;
                             if let Some(rec) = self.recorder.as_mut() {
                                 rec.set_mic(self.mic);
@@ -2459,19 +2903,6 @@ fn draw_level_meter(canvas: &mut Canvas, rect: Rect, level: f32) {
     }
 }
 
-/// Returns the value after `current` in `presets` (wraps to the first
-/// after the last). Returns the first preset if `current` isn't among
-/// them; returns `current` unchanged if `presets` is empty.
-fn next_fps(current: u32, presets: &[u32]) -> u32 {
-    if presets.is_empty() {
-        return current;
-    }
-    match presets.iter().position(|&f| f == current) {
-        Some(i) => presets[(i + 1) % presets.len()],
-        None => presets[0],
-    }
-}
-
 impl Overlay {
     /// Captures the freeze image and starts an overlay session (called by
     /// App on a hotkey). `self.snapshot` starts `None` — App follows up
@@ -2562,11 +2993,15 @@ impl Overlay {
     }
 
     /// Whether `id` matches any window owned by this overlay (main /
-    /// border / control bar). Used by App, where multiple sessions can
+    /// border / control bar / options popup). Used by App, where multiple sessions can
     /// coexist, to decide which session an incoming `WindowEvent` belongs to.
     pub(crate) fn owns_window(&self, id: WindowId) -> bool {
         self.window.as_ref().is_some_and(|w| w.id() == id)
             || self.control_window.as_ref().is_some_and(|w| w.id() == id)
+            || self
+                .control_popup_window
+                .as_ref()
+                .is_some_and(|w| w.id() == id)
             || self.border.iter().any(|s| s.window.id() == id)
     }
 
@@ -3492,23 +3927,26 @@ mod tests {
     }
 
     #[test]
-    fn next_fps_cycles_through_presets_and_wraps() {
-        let presets = [15, 24, 30, 60];
-        assert_eq!(next_fps(15, &presets), 24);
-        assert_eq!(next_fps(24, &presets), 30);
-        assert_eq!(next_fps(30, &presets), 60);
-        // Wraps from the last back to the first.
-        assert_eq!(next_fps(60, &presets), 15);
+    fn fps_presets_remove_zero_duplicates_and_out_of_range_values() {
+        assert_eq!(
+            sanitize_fps_presets(vec![0, 10, 60, 10, 20], &[15], GIF_MAX_FPS),
+            [10, 20]
+        );
     }
 
     #[test]
-    fn next_fps_jumps_to_first_when_current_not_in_presets() {
-        // Snaps to the first preset even if hand-edited to a value not among them.
-        assert_eq!(next_fps(45, &[15, 24, 30, 60]), 15);
+    fn fps_presets_use_fallback_when_nothing_valid_remains() {
+        assert_eq!(
+            sanitize_fps_presets(vec![0, 60], &[10, 15, 20, 25], GIF_MAX_FPS),
+            [10, 15, 20, 25]
+        );
     }
 
     #[test]
-    fn next_fps_keeps_current_when_presets_empty() {
-        assert_eq!(next_fps(30, &[]), 30);
+    fn nearest_fps_keeps_valid_values_and_clamps_invalid_ones() {
+        let options = [10, 15, 20, 25];
+        assert_eq!(nearest_fps(15, &options), 15);
+        assert_eq!(nearest_fps(60, &options), 25);
+        assert_eq!(nearest_fps(18, &options), 20);
     }
 }

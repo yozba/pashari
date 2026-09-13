@@ -43,7 +43,7 @@ struct Ripple {
 }
 
 /// Unshared state owned by each recording handler
-/// (`RecordHandler`/`GifHandler`/`GdiCapturer`) individually; never shared
+/// (`RecordHandler`/`AnimationHandler`/`GdiCapturer`) individually; never shared
 /// across threads.
 pub(super) struct ClickTracker {
     left_color: (u8, u8, u8),

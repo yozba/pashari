@@ -15,6 +15,7 @@ mod audio_session;
 /// directly (for the volume indicator while setting up a recording),
 /// without exposing the submodule layout itself.
 pub(crate) use audio_session::AudioSession;
+mod animation;
 mod click_ripple;
 mod gdi;
 mod gif;
@@ -42,9 +43,9 @@ use windows_capture::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 
+use animation::{AnimationFlags, AnimationHandler};
 use audio::AudioFormat;
 use click_ripple::{ClickTracker, unpack_color};
-use gif::{GifFlags, GifHandler};
 
 type HandlerError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -59,10 +60,32 @@ pub fn audio_input_device_names() -> Vec<String> {
 }
 
 /// Recording output format.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordFormat {
     Mp4,
     Gif,
+}
+
+impl RecordFormat {
+    pub const ALL: [Self; 2] = [Self::Mp4, Self::Gif];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Gif => "GIF",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+
+    pub fn supports_audio(self) -> bool {
+        matches!(self, Self::Mp4)
+    }
 }
 
 /// A recording request (caller → Recorder). The region is absolute
@@ -390,8 +413,8 @@ enum RecorderInner {
         /// stayed effectively silent throughout.
         strip_silent_audio: bool,
     },
-    Gif {
-        control: CaptureControl<GifHandler, HandlerError>,
+    Animation {
+        control: CaptureControl<AnimationHandler, HandlerError>,
     },
     /// GDI fallback path for a selection spanning multiple monitors (shared
     /// by mp4/gif). `audio` is always `None` for gif, which doesn't support
@@ -557,8 +580,9 @@ impl Recorder {
                     strip_silent_audio,
                 }))
             }
-            RecordFormat::Gif => {
-                let flags = GifFlags {
+            format => {
+                let flags = AnimationFlags {
+                    format,
                     crop,
                     path: req.path,
                     fps: req.fps,
@@ -570,9 +594,9 @@ impl Recorder {
                     capture_origin,
                 };
                 let settings = settings_for(monitor, ColorFormat::Rgba8, flags, req.show_cursor)?;
-                let control = GifHandler::start_free_threaded(settings)
+                let control = AnimationHandler::start_free_threaded(settings)
                     .map_err(|e| format!("録画開始に失敗: {e}"))?;
-                Ok(Recorder(RecorderInner::Gif { control }))
+                Ok(Recorder(RecorderInner::Animation { control }))
             }
         }
     }
@@ -584,7 +608,7 @@ impl Recorder {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let path = req.path.clone();
         // gif has no audio, so only create the session for mp4.
-        let (audio, gdi_audio) = if matches!(req.format, RecordFormat::Mp4) {
+        let (audio, gdi_audio) = if req.format.supports_audio() {
             let (session, fmt, rx) = audio_session::AudioSession::start(
                 req.desktop_audio,
                 req.mic,
@@ -694,7 +718,7 @@ impl Recorder {
                     mp4_strip::strip_unused_audio(Path::new(&path));
                 }
             }
-            RecorderInner::Gif { control } => {
+            RecorderInner::Animation { control } => {
                 control.stop().map_err(|e| format!("録画停止に失敗: {e}"))?;
             }
             RecorderInner::Gdi {
